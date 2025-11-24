@@ -1,0 +1,114 @@
+local http = require "http"
+local shortport = require "shortport"
+local stdnse = require "stdnse"
+local string = require "string"
+
+description = [[
+Measures noise of an HTTP server: how much unnecessary information it leaks
+in headers and error messages under different types of requests.
+]]
+
+author = "jealousgreen"
+license = "Same as Nmap--See https://nmap.org/book/man-legal.html"
+categories = {"discovery", "safe"}
+
+portrule = shortport.http
+
+local function has_version(str)
+  if not str then return false end
+  if str:match("%d+%.%d+%.%d+") then return true end
+  if str:match("%d+%.%d+") then return true end
+  return false
+end
+
+action = function(host, port)
+  local results = {}
+  local noise_score = 0
+
+  local tests = {
+    {
+      name = "Normal GET /",
+      run = function()
+        return http.get(host, port, "/")
+      end
+    },
+    {
+      name = "GET /random-path",
+      run = function()
+        local random_path = "/" .. stdnse.generate_random_string(12)
+        return http.get(host, port, random_path)
+      end
+    },
+    {
+      name = "Invalid method WHAT",
+      run = function()
+        return http.generic_request(host, port, { method = "WHAT", path = "/" })
+      end
+    }
+  }
+
+  for _, t in ipairs(tests) do
+    local ok, resp = pcall(t.run)
+
+    if not ok or not resp then
+      table.insert(results, t.name .. ": no response or request failed")
+    else
+      local headers = resp.header or {}
+      local body = resp.body or ""
+      local status = resp.status or "?"
+
+      local server = headers["Server"]
+      local x_powered = headers["X-Powered-By"]
+
+      local line_parts = {}
+
+      table.insert(line_parts, string.format("HTTP %s", status))
+      table.insert(line_parts, string.format("body_length=%d", #body))
+
+      if server then
+        table.insert(line_parts, 'Server="' .. server .. '"')
+        noise_score = noise_score + 2
+        if has_version(server) then
+          noise_score = noise_score + 1
+        end
+      end
+
+      if x_powered then
+        table.insert(line_parts, 'X-Powered-By="' .. x_powered .. '"')
+        noise_score = noise_score + 2
+        if has_version(x_powered) then
+          noise_score = noise_score + 1
+        end
+      end
+
+      if status >= 400 and #body > 500 then
+        noise_score = noise_score + 2
+      elseif status >= 400 and #body > 100 then
+        noise_score = noise_score + 1
+      end
+
+      local preview = body:sub(1, 80):gsub("%s+", " ")
+      if #preview > 0 then
+        table.insert(line_parts, 'body_preview="' .. preview .. '..."')
+      end
+
+      table.insert(results, t.name .. ": " .. table.concat(line_parts, "; "))
+    end
+  end
+
+  if noise_score > 10 then noise_score = 10 end
+  if noise_score < 0 then noise_score = 0 end
+
+  local summary
+  if noise_score <= 3 then
+    summary = string.format("Final noise: %d/10 — server is quiet", noise_score)
+  elseif noise_score <= 7 then
+    summary = string.format("Final noise: %d/10 — server is moderately chatty", noise_score)
+  else
+    summary = string.format("Final noise: %d/10 — server is very chatty", noise_score)
+  end
+
+  table.insert(results, 1, summary)
+
+  return stdnse.format_output(true, results)
+end
